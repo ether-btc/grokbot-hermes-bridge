@@ -1,8 +1,33 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/supersocks/dark.svg">
+  <img src=".github/supersocks/light.svg" alt="An ASCII suspension bridge carrying a chat bubble" width="420">
+</picture>
+
 # GrokBot ↔ Hermes Bridge
 
-A self-hosted MCP gateway and Agent Plugin template that lets Grok Bot talk to
-your existing Hermes Agent. Grok Bot remains the chat interface; Hermes runs
-on your machine and produces the answer.
+**Ask Grok Bot a question and let your own Hermes Agent answer it.**
+
+A self-hosted MCP gateway and Agent Plugin template. Grok Bot handles the conversation; Hermes runs on your machine.
+
+<p>
+  <a href="#requirements"><img src="https://img.shields.io/badge/Python-3.11%2B-316899?style=flat-square" alt="Python: 3.11+"></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/Gateway-MCP-76569c?style=flat-square" alt="Gateway: MCP"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/License-MIT-297252?style=flat-square" alt="License: MIT"></a>
+</p>
+
+<p><strong><a href="#quick-start">Set up the bridge →</a></strong></p>
+
+<p>
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#requirements">Requirements</a> ·
+  <a href="#configure-the-plugin">Plugin</a> ·
+  <a href="#security-model">Security</a> ·
+  <a href="#test-and-audit">Tests</a>
+</p>
+
+</div>
 
 The repository is operator-agnostic: it contains no live endpoint, token,
 hostname, private address, user path, account handle, or conversation.
