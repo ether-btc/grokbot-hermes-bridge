@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import asynccontextmanager
 from typing import Any, Callable, Optional
 
 from .config import GatewayConfig
@@ -319,6 +320,19 @@ def build_app(
     auth_provider = HermesOAuthProvider(config)
     server = server or build_hermes_server(config, auth_provider=auth_provider)
     inner = server.streamable_http_app()
+    job_store = getattr(server, "_hermes_job_store", None)
+    if job_store is not None:
+        original_lifespan = inner.router.lifespan_context
+
+        @asynccontextmanager
+        async def _lifespan_with_jobs(app: Any):
+            async with original_lifespan(app) as state:
+                try:
+                    yield state
+                finally:
+                    await job_store.shutdown()
+
+        inner.router.lifespan_context = _lifespan_with_jobs
     return HardeningMiddleware(
         inner,
         config,

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from functools import partial
 from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -28,13 +30,23 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.transport_security import TransportSecuritySettings
 
 from ..agent import HermesAgent
+from ..jobs import JobStore
 from .config import GatewayConfig
+from .security import redact_text
 
 logger = logging.getLogger("hermes_gateway.mcp.server")
 
 __all__ = ["build_hermes_server"]
 
-_TOOL_NAMES = ("hermes_ask", "hermes_status")
+_TOOL_NAMES = (
+    "hermes_ask",
+    "hermes_status",
+    "hermes_agent",
+    "hermes_agent_start",
+    "hermes_agent_poll",
+)
+
+_WORK_MODELS = frozenset({"xai-oauth/grok-4.7", "xaiOauth/grok-4.7"})
 
 
 def build_hermes_server(
@@ -81,11 +93,14 @@ def build_hermes_server(
             required_scopes=["hermes"],
         )
 
+    job_store = JobStore()
+
     server = FastMCP(
         name=config.service_name,
         instructions=(
-            "Hermes gateway. Exposes exactly hermes_ask and hermes_status. "
-            "No execution, no generic Hermes API."
+            "Hermes gateway. Exposes hermes_ask, hermes_status, hermes_agent, "
+            "hermes_agent_start, and hermes_agent_poll. "
+            "hermes_agent is a guarded worker. hermes_ask stays a single Freehand question."
         ),
         streamable_http_path=config.mcp_path,
         json_response=True,
@@ -95,25 +110,145 @@ def build_hermes_server(
         transport_security=security,
         debug=False,
     )
+    server._hermes_job_store = job_store
+
+    allowed_models = (
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-luna",
+    )
+    default_model = "gpt-6.1-sol"
 
     @server.tool()
-    async def hermes_ask(question: str, context: Optional[str] = None) -> str:
-        """Ask the live Hermes agent one question and return the exact bounded answer.
+    async def hermes_ask(question: str, context: Optional[str] = None, model: Optional[str] = None) -> str:
+        """Ask Freehand on the Pi one question and return the bounded answer.
 
         Args:
             question: The question or request to route.
             context: Optional non-sensitive context (treated as non-executable).
+            model: Optional Freehand model. Omit it for gpt-6.1-sol. Use gpt-6.3-astra for harder work. Other allowed names: gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-luna.
         """
-        # Async + cancellable: if the request is cancelled (e.g. transport
-        # timeout), the adapter kills and reaps the child process group
-        # before the cancellation propagates.
-        result = await agent.ask_async(question=question, context=context)
+        chosen = (model or "").strip() or default_model
+        if chosen not in allowed_models:
+            return json.dumps({"answer": "", "ok": False, "error": "model_not_allowed", "elapsed_ms": 0, "truncated": False})
+        routed = f"@@model:{chosen}\n{question}"
+        result = await agent.ask_async(question=routed, context=context)
         return json.dumps(result.to_dict(), ensure_ascii=False)
 
     @server.tool()
     async def hermes_status() -> str:
         """Return non-sensitive Hermes service status (hermes status, filtered)."""
         return json.dumps(await agent.status_async(), ensure_ascii=False)
+
+    @server.tool()
+    async def hermes_agent(message: str, context: Optional[str] = None, session_id: Optional[str] = None,
+                           model: Optional[str] = None) -> str:
+        """Run a bounded Hermes worker task and return the result. The model argument is optional and only "xai-oauth/grok-4.7" or "xaiOauth/grok-4.7" are accepted.
+
+        Args:
+            message: The task or request to run.
+            context: Optional non-sensitive context (treated as non-executable).
+            session_id: Optional worker session id previously created by this tool.
+            model: Optional model name; only "xai-oauth/grok-4.7" or "xaiOauth/grok-4.7" are accepted.
+        """
+        result = await agent.work_async(question=message, context=context, session_id=session_id, model=model)
+        return json.dumps({
+            "ok": result.ok,
+            "answer": result.answer,
+            "session_id": result.session_id,
+            "error": result.error,
+            "elapsed_ms": round(result.elapsed_ms, 1),
+            "truncated": result.truncated,
+        }, ensure_ascii=False)
+
+    @server.tool()
+    async def hermes_agent_start(message: str, context: Optional[str] = None,
+                                 session_id: Optional[str] = None,
+                                 model: Optional[str] = None) -> str:
+        """Start a bounded Hermes worker task in the background and return its job id.
+
+        Args:
+            message: The task or request to run.
+            context: Optional non-sensitive context (treated as non-executable).
+            session_id: Optional worker session id previously created by hermes_agent.
+            model: Optional model name; only "xai-oauth/grok-4.7" or "xaiOauth/grok-4.7" are accepted.
+        """
+        if model is not None and model not in _WORK_MODELS:
+            return json.dumps({
+                "ok": False,
+                "job_id": None,
+                "status": "error",
+                "error": "model_not_allowed",
+            }, ensure_ascii=False)
+        factory = partial(
+            agent.work_async,
+            question=message,
+            context=context,
+            session_id=session_id,
+            model=model,
+        )
+        started = job_store.start(factory)
+        if isinstance(started, dict):
+            return json.dumps({
+                "ok": False,
+                "job_id": None,
+                "status": "error",
+                "error": started.get("error") or "internal_error",
+            }, ensure_ascii=False)
+        return json.dumps({
+            "ok": True,
+            "job_id": started,
+            "status": "running",
+            "error": None,
+        }, ensure_ascii=False)
+
+    @server.tool()
+    async def hermes_agent_poll(job_id: str) -> str:
+        """Poll a background Hermes worker task started by hermes_agent_start."""
+        job = job_store.get(job_id) if isinstance(job_id, str) else None
+        if job is None:
+            return json.dumps({
+                "ok": False,
+                "job_id": job_id,
+                "status": "error",
+                "answer": "",
+                "session_id": None,
+                "error": "job_not_found",
+                "elapsed_ms": 0,
+                "truncated": False,
+            }, ensure_ascii=False)
+        if job.status == "running" or job.result is None:
+            elapsed = (time.monotonic() - job.created) * 1000.0
+            return json.dumps({
+                "ok": True,
+                "job_id": job_id,
+                "status": "running",
+                "answer": "",
+                "session_id": None,
+                "error": None,
+                "elapsed_ms": round(elapsed, 1),
+                "truncated": False,
+            }, ensure_ascii=False)
+        secrets = [config.secret] if config.secret else []
+        result = job.result
+        answer = redact_text(result.get("answer", ""), secrets)
+        error = redact_text(result.get("error"), secrets)
+        return json.dumps({
+            "ok": bool(result.get("ok", False)),
+            "job_id": job_id,
+            "status": job.status,
+            "answer": answer or "",
+            "session_id": result.get("session_id"),
+            "error": error,
+            "elapsed_ms": round(float(result.get("elapsed_ms") or 0.0), 1),
+            "truncated": bool(result.get("truncated", False)),
+        }, ensure_ascii=False)
 
     if auth_provider is not None:
         server.custom_route("/oauth/approve", methods=["GET", "POST"])(auth_provider.approval)

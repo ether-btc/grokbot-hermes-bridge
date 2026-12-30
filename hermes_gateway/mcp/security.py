@@ -24,6 +24,7 @@ __all__ = [
     "SecretStore",
     "authenticate",
     "RedactingFilter",
+    "redact_text",
     "AUTH_FAIL_REASON",
 ]
 
@@ -106,6 +107,24 @@ def authenticate(store: SecretStore, authorization_header: Optional[str]) -> boo
 def is_health_path(path: str) -> bool:
     """The non-sensitive health endpoint is exempt from auth (see gateway)."""
     return path in ("/health", "/healthz") or path.startswith("/health/")
+
+
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/\-=]+")
+_BRIDGE_TOKEN_RE = re.compile(r"(?i)(x-hermes-bridge-token:\s*)[^;\r\n]+")
+
+
+def redact_text(text: Optional[str], secrets: Iterable[str] = ()) -> Optional[str]:
+    """Redact configured secrets and bearer-like tokens from a text value."""
+    if not text:
+        return text
+    redacted = text
+    for secret in secrets:
+        secret = (secret or "").strip()
+        if secret:
+            redacted = re.sub(re.escape(secret), "<redacted>", redacted, flags=re.IGNORECASE)
+    redacted = _BEARER_RE.sub(r"\1<redacted>", redacted)
+    redacted = _BRIDGE_TOKEN_RE.sub(r"\1<redacted>", redacted)
+    return redacted
 
 
 class RedactingFilter(logging.Filter):

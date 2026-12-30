@@ -201,15 +201,17 @@ def _filter_status_lines(text: str) -> List[str]:
 class HermesResult:
     """A bounded, serialisable answer produced by the Hermes adapter."""
 
-    __slots__ = ("answer", "ok", "error", "elapsed_ms", "truncated")
+    __slots__ = ("answer", "ok", "error", "elapsed_ms", "truncated", "session_id")
 
     def __init__(self, answer: str, ok: bool, elapsed_ms: float,
-                 error: Optional[str] = None, truncated: bool = False):
+                 error: Optional[str] = None, truncated: bool = False,
+                 session_id: Optional[str] = None):
         self.answer = answer
         self.ok = ok
         self.error = error
         self.elapsed_ms = elapsed_ms
         self.truncated = truncated
+        self.session_id = session_id
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -445,6 +447,81 @@ class HermesAgent:
             answer = answer[:MAX_ANSWER_LEN]
         return HermesResult(answer, True, elapsed_ms, truncated=truncated)
 
+    ALLOWED_WORK_MODELS = {"xai-oauth/grok-4.7", "xaiOauth/grok-4.7"}
+
+    def _work_argv(self, prompt: str, session_id: Optional[str] = None,
+                   model: Optional[str] = None) -> List[str]:
+        argv = [str(self.hermes_bin), "agent"]
+        if model is not None:
+            argv.extend(["--model", model])
+        if session_id:
+            argv.extend(["--session", session_id])
+        argv.extend(["--", prompt])
+        return argv
+
+    @staticmethod
+    def _parse_work_output(text: str) -> Tuple[str, Optional[str], Optional[str]]:
+        """Return (answer, session_id, error)."""
+        if text == "@@error:session_not_allowed":
+            return "", None, "session_not_allowed"
+        if text == "@@error:model":
+            return "", None, "model_not_allowed"
+        lines = text.splitlines()
+        session_id: Optional[str] = None
+        if lines and lines[-1].startswith("@@session:"):
+            session_id = lines[-1][len("@@session:"):]
+            lines = lines[:-1]
+        answer = "\n".join(lines).strip()
+        if answer == "@@error:model":
+            return "", None, "model_not_allowed"
+        return answer, session_id, None
+
+    async def work_async(self, question: str, context: Optional[str] = None,
+                         session_id: Optional[str] = None,
+                         model: Optional[str] = None,
+                         timeout_seconds: Optional[float] = None) -> HermesResult:
+        """Run a bounded worker call (cancellable)."""
+        start = time.monotonic()
+        self._call_count += 1
+
+        if model is not None and model not in self.ALLOWED_WORK_MODELS:
+            return HermesResult("", False, 0.0, error="model_not_allowed")
+
+        prompt = self._build_prompt(question, context)
+        if prompt is None:
+            return HermesResult("", False, 0.0, error="empty_question")
+
+        timeout = _clamp_timeout(timeout_seconds, self.ask_timeout_seconds, 1800.0)
+        try:
+            stdout, returncode = await self._run_async(
+                self._work_argv(prompt, session_id, model), timeout,
+                include_turns=True)
+        except asyncio.TimeoutError:
+            return HermesResult("", False, (time.monotonic() - start) * 1000.0,
+                               error="timeout")
+        except OSError:
+            return HermesResult("", False, (time.monotonic() - start) * 1000.0,
+                               error="spawn_failed")
+
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        text = _clean_output(stdout.decode("utf-8", errors="replace"))
+        answer, out_session_id, parse_error = self._parse_work_output(text)
+        if parse_error is not None:
+            return HermesResult("", False, elapsed_ms, error=parse_error,
+                               session_id=out_session_id)
+        if returncode != 0:
+            return HermesResult("", False, elapsed_ms,
+                               error=f"agent_exit_{int(returncode)}")
+        if not answer and not out_session_id:
+            return HermesResult("", False, elapsed_ms, error="empty_response",
+                               session_id=out_session_id)
+
+        truncated = len(answer) > MAX_ANSWER_LEN
+        if truncated:
+            answer = answer[:MAX_ANSWER_LEN]
+        return HermesResult(answer, True, elapsed_ms, truncated=truncated,
+                           session_id=out_session_id)
+
     async def status_async(self) -> Dict[str, object]:
         """Non-sensitive service status (cancellable serving path)."""
         self._call_count += 1
@@ -536,7 +613,8 @@ class HermesAgent:
             "error": error,
             "backend": "hermes-cli",
             "calls": self._call_count,
-            "tools": ["hermes_ask", "hermes_status"],
+            "tools": ["hermes_ask", "hermes_status", "hermes_agent",
+                      "hermes_agent_start", "hermes_agent_poll"],
             "exec": False,  # explicitly advertise: no execution surface
             "api": False,   # explicitly advertise: no generic Hermes API surface
             "status_lines": lines,

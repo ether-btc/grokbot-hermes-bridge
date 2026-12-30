@@ -90,6 +90,69 @@ class HermesAdapterTests(unittest.TestCase):
             self.assertEqual(len(argv), 2)
             self.assertEqual(argv[1], "--oneshot=hello --version; still data")
 
+    def test_refused_session_is_not_reported_as_a_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "hermes"
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(binary, 0o700)
+            home = root / "home"
+            home.mkdir()
+            agent = HermesAgent(hermes_bin=str(binary), hermes_home=str(home))
+
+            async def fake_run(argv, timeout, *, include_turns):
+                return b"@@error:session_not_allowed\n", 2
+
+            agent._run_async = fake_run
+            result = asyncio.run(agent.work_async("hello", session_id="abcdefghijklmnop"))
+            self.assertFalse(result.ok)
+            self.assertEqual(result.error, "session_not_allowed")
+            self.assertNotIn("session_id", result.to_dict())
+
+    def test_allowed_model_lands_in_work_argv_before_dashes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "hermes"
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(binary, 0o700)
+            home = root / "home"
+            home.mkdir()
+            agent = HermesAgent(hermes_bin=str(binary), hermes_home=str(home))
+            argv = agent._work_argv("do it", model="xai-oauth/grok-4.7")
+            self.assertIn("--model", argv)
+            idx_model = argv.index("--model")
+            idx_dash = argv.index("--")
+            self.assertLess(idx_model, idx_dash)
+            self.assertEqual(argv[idx_model + 1], "xai-oauth/grok-4.7")
+
+    def test_unknown_model_returns_error_without_spawning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "hermes"
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(binary, 0o700)
+            home = root / "home"
+            home.mkdir()
+            agent = HermesAgent(hermes_bin=str(binary), hermes_home=str(home))
+
+            called = {"value": False}
+
+            async def fake_run(argv, timeout, *, include_turns):
+                called["value"] = True
+                return b"", 0
+
+            agent._run_async = fake_run
+            result = asyncio.run(agent.work_async("hello", model="nope"))
+            self.assertFalse(result.ok)
+            self.assertEqual(result.error, "model_not_allowed")
+            self.assertFalse(called["value"])
+
+    def test_parse_work_output_model_error(self) -> None:
+        answer, session_id, error = HermesAgent._parse_work_output("@@error:model\n")
+        self.assertEqual(answer, "")
+        self.assertIsNone(session_id)
+        self.assertEqual(error, "model_not_allowed")
+
 
 if __name__ == "__main__":
     unittest.main()

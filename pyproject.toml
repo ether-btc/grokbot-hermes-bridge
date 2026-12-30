@@ -24,3 +24,6 @@ Repository = "https://github.com/iamsupersocks/grokbot-hermes-bridge"
 
 [tool.setuptools.packages.find]
 include = ["hermes_gateway*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
