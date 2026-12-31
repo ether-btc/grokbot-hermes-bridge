@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from hermes_gateway.agent import (
     HermesAgent,
@@ -187,6 +188,81 @@ class ErrorTransparencyTests(unittest.TestCase):
             self.assertNotIn(OWNER_CODE, result.error)
             self.assertNotIn("tok123", result.error)
             self.assertLessEqual(len(result.error), len("agent_exit_1: ") + MAX_ERROR_DETAIL_LEN)
+
+    def test_work_async_nonzero_falls_back_to_agent_log_tail_stop_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = _make_agent(tmp)
+            log_path = Path(tmp) / "agent.log"
+            session_id = "local-sess123"
+            log_path.write_text(
+                "2026-12-30 09:00:00,000 INFO [local-sess123] agent.conversation_loop: "
+                "Turn ended: reason=old_reason model=grok-4.7 session=local-sess123\n"
+                + ("x" * 70000)
+                + "\n2026-12-31 10:08:56,807 INFO [local-sess123] agent.conversation_loop: "
+                "Turn ended: reason=max_iterations_reached(24/24) model=grok-4.7 "
+                "api_calls=24/24 session=local-sess123\n",
+                encoding="utf-8",
+            )
+
+            async def fake_run(argv, timeout, *, include_turns):
+                return (
+                    f"partial answer\n@@session:{session_id}\n".encode(),
+                    b"",
+                    1,
+                )
+
+            agent._run_async = fake_run
+            with patch.dict(os.environ, {"HERMES_AGENT_LOG_PATH": str(log_path)}):
+                result = asyncio.run(agent.work_async("hello"))
+            self.assertFalse(result.ok)
+            self.assertEqual(result.session_id, session_id)
+            self.assertEqual(result.error, "agent_exit_1: max_iterations_reached(24/24)")
+
+    def test_work_async_nonzero_missing_log_file_falls_back_to_base_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = _make_agent(tmp)
+            missing = Path(tmp) / "does-not-exist" / "agent.log"
+
+            async def fake_run(argv, timeout, *, include_turns):
+                return (
+                    b"partial answer\n@@session:local-missinglog\n",
+                    b"",
+                    1,
+                )
+
+            agent._run_async = fake_run
+            with patch.dict(os.environ, {"HERMES_AGENT_LOG_PATH": str(missing)}):
+                result = asyncio.run(agent.work_async("hello"))
+            self.assertFalse(result.ok)
+            self.assertEqual(result.session_id, "local-missinglog")
+            self.assertEqual(result.error, "agent_exit_1")
+
+    def test_work_async_nonzero_log_stop_reason_is_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = _make_agent(tmp, redact_secrets=(OWNER_CODE,))
+            log_path = Path(tmp) / "agent.log"
+            session_id = "local-redact1"
+            log_path.write_text(
+                "2026-12-31 10:08:56,807 INFO [local-redact1] agent.conversation_loop: "
+                f"Turn ended: reason=stop_with_{OWNER_CODE} model=grok-4.7 "
+                "session=local-redact1\n",
+                encoding="utf-8",
+            )
+
+            async def fake_run(argv, timeout, *, include_turns):
+                return (
+                    f"partial answer\n@@session:{session_id}\n".encode(),
+                    b"",
+                    1,
+                )
+
+            agent._run_async = fake_run
+            with patch.dict(os.environ, {"HERMES_AGENT_LOG_PATH": str(log_path)}):
+                result = asyncio.run(agent.work_async("hello"))
+            self.assertFalse(result.ok)
+            self.assertTrue(result.error.startswith("agent_exit_1: stop_with_"))
+            self.assertIn("<redacted>", result.error)
+            self.assertNotIn(OWNER_CODE, result.error)
 
     def test_extract_stop_reason_variants(self) -> None:
         self.assertEqual(

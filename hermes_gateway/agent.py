@@ -77,6 +77,7 @@ KILL_GRACE_SECONDS = 5.0        # SIGTERM -> SIGKILL escalation grace
 MAX_CAPTURE_BYTES = 262_144     # hard cap on bytes collected from the child
 MAX_STDERR_BYTES = 4096         # bounded tail of child stderr kept for error detail
 MAX_ERROR_DETAIL_LEN = 240      # concise error detail cap
+MAX_LOG_TAIL_BYTES = 65_536     # read only the last 64 KiB of agent.log
 
 MIN_TURNS = 1
 MAX_TURNS = 30
@@ -118,6 +119,7 @@ _MAX_ITER_RE = re.compile(r"max_iterations_reached\s*\(\s*(\d+)\s*/\s*(\d+)\s*\)
 _REASON_RE = re.compile(
     r"(?i)\b(?:turn_exit_reason|reason)\s*[:=]\s*['\"]?([A-Za-z0-9_.:()/\-]{1,120})"
 )
+_TURN_ENDED_RE = re.compile(r"Turn ended:\s*reason=(\S+)")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -131,6 +133,35 @@ def _extract_stop_reason(text: str) -> Optional[str]:
         if value and value.lower() not in {"unknown", "none"}:
             return value
     return None
+
+
+def _extract_log_stop_reason(session_id: Optional[str],
+                             log_path: Optional[str] = None) -> Optional[str]:
+    if not session_id:
+        return None
+    path = Path(log_path).expanduser() if log_path else Path(
+        os.environ.get("HERMES_AGENT_LOG_PATH")
+        or str(Path.home() / ".hermes" / "logs" / "agent.log")
+    ).expanduser()
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - MAX_LOG_TAIL_BYTES))
+            data = handle.read(MAX_LOG_TAIL_BYTES)
+    except (OSError, ValueError):
+        return None
+    session_re = re.compile(
+        r"(?<![A-Za-z0-9_-])" + re.escape(session_id) + r"(?![A-Za-z0-9_-])"
+    )
+    reason: Optional[str] = None
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if "Turn ended:" not in line or not session_re.search(line):
+            continue
+        match = _TURN_ENDED_RE.search(line)
+        if match:
+            reason = match.group(1).rstrip(".,;")
+    return reason
 
 
 def _clip_tail(text: str, limit: int) -> str:
@@ -306,7 +337,9 @@ class HermesAgent:
     def _redact(self, text: Optional[str]) -> Optional[str]:
         return redact_text(text, self._redact_secrets)
 
-    def _exit_error(self, returncode: int, stderr: Union[str, bytes, None] = None) -> str:
+    def _exit_error(self, returncode: int, stderr: Union[str, bytes, None] = None,
+                    session_id: Optional[str] = None,
+                    stdout: Union[str, bytes, None] = None) -> str:
         base = f"agent_exit_{int(returncode)}"
         if isinstance(stderr, bytes):
             stderr_text = stderr.decode("utf-8", errors="replace")
@@ -316,6 +349,17 @@ class HermesAgent:
             stderr_text = ""
         stderr_text = self._redact(_clean_output(stderr_text)) or ""
         detail = _extract_stop_reason(stderr_text)
+        if detail is None and stdout:
+            if isinstance(stdout, bytes):
+                stdout_text = stdout.decode("utf-8", errors="replace")
+            else:
+                stdout_text = stdout
+            stdout_text = self._redact(_clean_output(stdout_text)) or ""
+            detail = _extract_stop_reason(stdout_text)
+        if detail is None and session_id:
+            log_reason = _extract_log_stop_reason(session_id)
+            if log_reason:
+                detail = self._redact(log_reason)
         if detail is None:
             detail = _clip_tail(stderr_text, MAX_ERROR_DETAIL_LEN)
         if detail:
@@ -599,7 +643,9 @@ class HermesAgent:
             answer = answer[:MAX_ANSWER_LEN]
         if returncode != 0:
             return HermesResult(answer, False, elapsed_ms,
-                               error=self._exit_error(returncode, stderr_bytes),
+                               error=self._exit_error(
+                                   returncode, stderr_bytes,
+                                   session_id=out_session_id, stdout=text),
                                truncated=truncated,
                                session_id=out_session_id)
         if not answer and not out_session_id:
