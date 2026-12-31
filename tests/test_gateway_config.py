@@ -101,7 +101,7 @@ class HermesAdapterTests(unittest.TestCase):
             agent = HermesAgent(hermes_bin=str(binary), hermes_home=str(home))
 
             async def fake_run(argv, timeout, *, include_turns):
-                return b"@@error:session_not_allowed\n", 2
+                return b"@@error:session_not_allowed\n", b"", 2
 
             agent._run_async = fake_run
             result = asyncio.run(agent.work_async("hello", session_id="abcdefghijklmnop"))
@@ -139,7 +139,7 @@ class HermesAdapterTests(unittest.TestCase):
 
             async def fake_run(argv, timeout, *, include_turns):
                 called["value"] = True
-                return b"", 0
+                return b"", b"", 0
 
             agent._run_async = fake_run
             result = asyncio.run(agent.work_async("hello", model="nope"))

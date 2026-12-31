@@ -530,7 +530,7 @@ class AgentAsyncTimeoutTests(unittest.TestCase):
 
             async def fake_run(argv, timeout, *, include_turns):
                 seen.append(timeout)
-                return b"ok\n", 0
+                return b"ok\n", b"", 0
 
             agent._run_async = fake_run
 

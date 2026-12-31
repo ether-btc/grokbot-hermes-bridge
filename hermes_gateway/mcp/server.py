@@ -65,6 +65,7 @@ def build_hermes_server(
         hermes_home=config.hermes_home,
         max_turns=config.max_turns,
         ask_timeout_seconds=config.ask_timeout_seconds,
+        redact_secrets=(config.secret,) if config.secret else (),
     )
 
     security = TransportSecuritySettings(

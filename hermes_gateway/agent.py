@@ -16,6 +16,10 @@ bounded subprocess call, and ``hermes_status`` to ``hermes status``:
     runtime config — nothing is hardcoded here;
   * hard timeout (180 s max) on every call; non-zero exit, empty output and
     timeout all produce bounded, non-leaking error results;
+  * child stderr is captured through a bounded 4 KiB tail buffer and passed
+    through ``redact_text()`` before being stored or returned; a non-zero exit
+    preserves any already-parsed partial answer and session id, with a concise
+    error string naming the detected stop reason (or a redacted stderr tail);
   * output is cleaned (ANSI/control stripped) and the exact final answer is
     returned;
   * no SSH, no shell tool, no generic Hermes API is reachable from here.
@@ -40,7 +44,9 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
+
+from .mcp.security import redact_text
 
 __all__ = [
     "HermesAgent",
@@ -54,6 +60,8 @@ __all__ = [
     "STATUS_TIMEOUT_SECONDS",
     "KILL_GRACE_SECONDS",
     "MAX_CAPTURE_BYTES",
+    "MAX_STDERR_BYTES",
+    "MAX_ERROR_DETAIL_LEN",
     "MIN_TURNS",
     "MAX_TURNS",
     "MAX_QUESTION_LEN",
@@ -67,6 +75,8 @@ ASK_TIMEOUT_SECONDS = 180.0     # hard upper bound per task spec
 STATUS_TIMEOUT_SECONDS = 30.0
 KILL_GRACE_SECONDS = 5.0        # SIGTERM -> SIGKILL escalation grace
 MAX_CAPTURE_BYTES = 262_144     # hard cap on bytes collected from the child
+MAX_STDERR_BYTES = 4096         # bounded tail of child stderr kept for error detail
+MAX_ERROR_DETAIL_LEN = 240      # concise error detail cap
 
 MIN_TURNS = 1
 MAX_TURNS = 30
@@ -103,6 +113,31 @@ _SENSITIVE_LINE_RE = re.compile(
 )
 _MAX_STATUS_LINES = 40
 _MAX_STATUS_LINE_LEN = 200
+
+_MAX_ITER_RE = re.compile(r"max_iterations_reached\s*\(\s*(\d+)\s*/\s*(\d+)\s*\)")
+_REASON_RE = re.compile(
+    r"(?i)\b(?:turn_exit_reason|reason)\s*[:=]\s*['\"]?([A-Za-z0-9_.:()/\-]{1,120})"
+)
+_WS_RE = re.compile(r"\s+")
+
+
+def _extract_stop_reason(text: str) -> Optional[str]:
+    match = _MAX_ITER_RE.search(text)
+    if match:
+        return f"max_iterations_reached({match.group(1)}/{match.group(2)})"
+    match = _REASON_RE.search(text)
+    if match:
+        value = match.group(1).rstrip(".,;")
+        if value and value.lower() not in {"unknown", "none"}:
+            return value
+    return None
+
+
+def _clip_tail(text: str, limit: int) -> str:
+    snippet = _WS_RE.sub(" ", text).strip()
+    if len(snippet) <= limit:
+        return snippet
+    return "..." + snippet[-(limit - 3):]
 
 
 class HermesUnavailableError(RuntimeError):
@@ -248,6 +283,7 @@ class HermesAgent:
         kill_grace_seconds: object = KILL_GRACE_SECONDS,
         runner: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run,
         spawner: Optional[Callable] = None,
+        redact_secrets: Iterable[str] = (),
     ):
         self.name = name
         self.hermes_bin = resolve_hermes_binary(hermes_bin)
@@ -261,7 +297,30 @@ class HermesAgent:
             kill_grace_seconds, KILL_GRACE_SECONDS, 30.0)
         self._runner = runner
         self._spawner = spawner
+        self._redact_secrets = tuple(
+            value for value in (str(secret or "").strip() for secret in (redact_secrets or ()))
+            if value
+        )
         self._call_count = 0
+
+    def _redact(self, text: Optional[str]) -> Optional[str]:
+        return redact_text(text, self._redact_secrets)
+
+    def _exit_error(self, returncode: int, stderr: Union[str, bytes, None] = None) -> str:
+        base = f"agent_exit_{int(returncode)}"
+        if isinstance(stderr, bytes):
+            stderr_text = stderr.decode("utf-8", errors="replace")
+        elif isinstance(stderr, str):
+            stderr_text = stderr
+        else:
+            stderr_text = ""
+        stderr_text = self._redact(_clean_output(stderr_text)) or ""
+        detail = _extract_stop_reason(stderr_text)
+        if detail is None:
+            detail = _clip_tail(stderr_text, MAX_ERROR_DETAIL_LEN)
+        if detail:
+            return f"{base}: {detail}"
+        return base
 
     # -- internals -----------------------------------------------------------
 
@@ -330,9 +389,9 @@ class HermesAgent:
             cwd=str(self.hermes_home),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            # stderr is never surfaced (it may carry paths/config detail) —
-            # drop it at the kernel boundary instead of buffering it.
-            stderr=asyncio.subprocess.DEVNULL,
+            # Capture stderr through a bounded tail buffer; it is redacted
+            # before being stored or returned in an error string.
+            stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
 
@@ -364,27 +423,53 @@ class HermesAgent:
         await proc.wait()
 
     @staticmethod
-    async def _collect(proc, cap: int = MAX_CAPTURE_BYTES) -> Tuple[bytes, int]:
-        """Drain the child's stdout with a hard byte cap, then reap it.
-
-        Bytes beyond ``cap`` are discarded (bounded memory) while the stream
-        keeps draining so the child never blocks on a full pipe. Returns
-        ``(captured_bytes, returncode)``.
-        """
+    async def _read_stream(stream, cap: int, *, keep_tail: bool) -> bytes:
+        """Read a child stream with a hard byte cap (head or tail retained)."""
+        if stream is None or cap <= 0:
+            return b""
+        if keep_tail:
+            buf = bytearray()
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                if len(chunk) >= cap:
+                    buf = bytearray(chunk[-cap:])
+                else:
+                    buf.extend(chunk)
+                    if len(buf) > cap:
+                        del buf[: len(buf) - cap]
+            return bytes(buf)
         chunks: List[bytes] = []
         total = 0
         while True:
-            chunk = await proc.stdout.read(65536)
+            chunk = await stream.read(65536)
             if not chunk:
                 break
             if total < cap:
                 chunks.append(chunk[: cap - total])
             total += len(chunk)
+        return b"".join(chunks)
+
+    @staticmethod
+    async def _collect(proc, cap: int = MAX_CAPTURE_BYTES,
+                       stderr_cap: int = MAX_STDERR_BYTES) -> Tuple[bytes, bytes, int]:
+        """Drain stdout (head, capped) and stderr (tail, capped), then reap.
+
+        Bytes beyond ``cap`` on stdout are discarded; stderr keeps only the
+        last ``stderr_cap`` bytes (bounded memory) while both streams keep
+        draining so the child never blocks on a full pipe. Returns
+        ``(stdout_bytes, stderr_tail_bytes, returncode)``.
+        """
+        stdout_bytes, stderr_bytes = await asyncio.gather(
+            HermesAgent._read_stream(proc.stdout, cap, keep_tail=False),
+            HermesAgent._read_stream(proc.stderr, stderr_cap, keep_tail=True),
+        )
         returncode = await proc.wait()
-        return b"".join(chunks), returncode
+        return stdout_bytes, stderr_bytes, returncode
 
     async def _run_async(self, argv: List[str], timeout: float, *,
-                         include_turns: bool) -> Tuple[bytes, int]:
+                         include_turns: bool) -> Tuple[bytes, bytes, int]:
         """Run one bounded, cancellable child process to completion.
 
         On timeout or cancellation the process group is SIGTERM'd, escalated
@@ -423,7 +508,7 @@ class HermesAgent:
             return HermesResult("", False, 0.0, error="empty_question")
 
         try:
-            stdout, returncode = await self._run_async(
+            stdout, stderr_bytes, returncode = await self._run_async(
                 self._ask_argv(prompt), self.ask_timeout_seconds, include_turns=True)
         except asyncio.TimeoutError:
             return HermesResult("", False, (time.monotonic() - start) * 1000.0,
@@ -433,18 +518,17 @@ class HermesAgent:
                                error="spawn_failed")
 
         elapsed_ms = (time.monotonic() - start) * 1000.0
-        if returncode != 0:
-            # Never surface stderr — it may carry paths/config detail.
-            return HermesResult("", False, elapsed_ms,
-                               error=f"agent_exit_{int(returncode)}")
-
-        answer = _clean_output(stdout.decode("utf-8", errors="replace"))
-        if not answer:
-            return HermesResult("", False, elapsed_ms, error="empty_response")
-
+        answer = self._redact(
+            _clean_output(stdout.decode("utf-8", errors="replace"))) or ""
         truncated = len(answer) > MAX_ANSWER_LEN
         if truncated:
             answer = answer[:MAX_ANSWER_LEN]
+        if returncode != 0:
+            return HermesResult(answer, False, elapsed_ms,
+                               error=self._exit_error(returncode, stderr_bytes),
+                               truncated=truncated)
+        if not answer:
+            return HermesResult("", False, elapsed_ms, error="empty_response")
         return HermesResult(answer, True, elapsed_ms, truncated=truncated)
 
     ALLOWED_WORK_MODELS = {"xai-oauth/grok-4.7", "xaiOauth/grok-4.7"}
@@ -493,7 +577,7 @@ class HermesAgent:
 
         timeout = _clamp_timeout(timeout_seconds, self.ask_timeout_seconds, 1800.0)
         try:
-            stdout, returncode = await self._run_async(
+            stdout, stderr_bytes, returncode = await self._run_async(
                 self._work_argv(prompt, session_id, model), timeout,
                 include_turns=True)
         except asyncio.TimeoutError:
@@ -509,16 +593,19 @@ class HermesAgent:
         if parse_error is not None:
             return HermesResult("", False, elapsed_ms, error=parse_error,
                                session_id=out_session_id)
+        answer = self._redact(answer) or ""
+        truncated = len(answer) > MAX_ANSWER_LEN
+        if truncated:
+            answer = answer[:MAX_ANSWER_LEN]
         if returncode != 0:
-            return HermesResult("", False, elapsed_ms,
-                               error=f"agent_exit_{int(returncode)}")
+            return HermesResult(answer, False, elapsed_ms,
+                               error=self._exit_error(returncode, stderr_bytes),
+                               truncated=truncated,
+                               session_id=out_session_id)
         if not answer and not out_session_id:
             return HermesResult("", False, elapsed_ms, error="empty_response",
                                session_id=out_session_id)
 
-        truncated = len(answer) > MAX_ANSWER_LEN
-        if truncated:
-            answer = answer[:MAX_ANSWER_LEN]
         return HermesResult(answer, True, elapsed_ms, truncated=truncated,
                            session_id=out_session_id)
 
@@ -530,7 +617,7 @@ class HermesAgent:
         lines: List[str] = []
         error: Optional[str] = None
         try:
-            stdout, returncode = await self._run_async(
+            stdout, _stderr_bytes, returncode = await self._run_async(
                 argv, self.status_timeout_seconds, include_turns=False)
             ok = returncode == 0
             if not ok:
@@ -568,18 +655,16 @@ class HermesAgent:
                                error="spawn_failed")
 
         elapsed_ms = (time.monotonic() - start) * 1000.0
-        if proc.returncode != 0:
-            # Never surface stderr — it may carry paths/config detail.
-            return HermesResult("", False, elapsed_ms,
-                               error=f"agent_exit_{int(proc.returncode)}")
-
-        answer = _clean_output(proc.stdout or "")
-        if not answer:
-            return HermesResult("", False, elapsed_ms, error="empty_response")
-
+        answer = self._redact(_clean_output(proc.stdout or "")) or ""
         truncated = len(answer) > MAX_ANSWER_LEN
         if truncated:
             answer = answer[:MAX_ANSWER_LEN]
+        if proc.returncode != 0:
+            return HermesResult(answer, False, elapsed_ms,
+                               error=self._exit_error(proc.returncode, proc.stderr),
+                               truncated=truncated)
+        if not answer:
+            return HermesResult("", False, elapsed_ms, error="empty_response")
         return HermesResult(answer, True, elapsed_ms, truncated=truncated)
 
     def status(self) -> Dict[str, object]:
